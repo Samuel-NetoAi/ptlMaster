@@ -5,7 +5,7 @@
   "resumo": {
     "ajustado para divulgação": 15,
     "arquivo de publicação": 7,
-    "inalterado": 1044
+    "inalterado": 1052
   },
   "arquivos": [
     {
@@ -2253,6 +2253,12 @@
       "estado": "inalterado"
     },
     {
+      "arquivo": "api-apptvsim/public/fonts/Inter-OFL.txt",
+      "sha256": "5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57",
+      "sha256_origem": "5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57",
+      "estado": "inalterado"
+    },
+    {
       "arquivo": "api-apptvsim/public/fonts/Inter-VariableFont.ttf",
       "sha256": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031",
       "sha256_origem": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031",
@@ -2292,6 +2298,12 @@
       "arquivo": "api-apptvsim/public/index.php",
       "sha256": "eba77cba39695b6bd091fe5211d481f7ebb2ce2d8d26230b5a609465d0a4aff9",
       "sha256_origem": "eba77cba39695b6bd091fe5211d481f7ebb2ce2d8d26230b5a609465d0a4aff9",
+      "estado": "inalterado"
+    },
+    {
+      "arquivo": "api-apptvsim/public/robots.txt",
+      "sha256": "e5c4b84484ee4216e9373be99380320c25dd94805f99f0a805846f087636553f",
+      "sha256_origem": "e5c4b84484ee4216e9373be99380320c25dd94805f99f0a805846f087636553f",
       "estado": "inalterado"
     },
     {
@@ -5217,6 +5229,18 @@
       "estado": "inalterado"
     },
     {
+      "arquivo": "apptvsim/linux/CMakeLists.txt",
+      "sha256": "63351298a4ffb401c164b901a7f44cc823591ca42cef621eeaf2a57a41afd523",
+      "sha256_origem": "63351298a4ffb401c164b901a7f44cc823591ca42cef621eeaf2a57a41afd523",
+      "estado": "inalterado"
+    },
+    {
+      "arquivo": "apptvsim/linux/flutter/CMakeLists.txt",
+      "sha256": "787189e2623313cfee590a0b553338eb9fc68b3af922ddd77c5d39c75f989aeb",
+      "sha256_origem": "787189e2623313cfee590a0b553338eb9fc68b3af922ddd77c5d39c75f989aeb",
+      "estado": "inalterado"
+    },
+    {
       "arquivo": "apptvsim/linux/flutter/generated_plugin_registrant.cc",
       "sha256": "359cf06e3d829d6dbea3c8cbdfe98a378884bbc5c7a6319f2e4e862b1b753e27",
       "sha256_origem": "359cf06e3d829d6dbea3c8cbdfe98a378884bbc5c7a6319f2e4e862b1b753e27",
@@ -5232,6 +5256,12 @@
       "arquivo": "apptvsim/linux/flutter/generated_plugins.cmake",
       "sha256": "91ccb103176971d65d352614c0070dcdad91027d2201aba8cd1b8b380a57b474",
       "sha256_origem": "91ccb103176971d65d352614c0070dcdad91027d2201aba8cd1b8b380a57b474",
+      "estado": "inalterado"
+    },
+    {
+      "arquivo": "apptvsim/linux/runner/CMakeLists.txt",
+      "sha256": "8cdcfd911e770fd7d511c97c7bce6559486a815352a47c953f7ef632e236d2cc",
+      "sha256_origem": "8cdcfd911e770fd7d511c97c7bce6559486a815352a47c953f7ef632e236d2cc",
       "estado": "inalterado"
     },
     {
@@ -6303,6 +6333,18 @@
       "estado": "inalterado"
     },
     {
+      "arquivo": "apptvsim/windows/CMakeLists.txt",
+      "sha256": "c5977b2f65efd9a43abeb80a5b1bdbbbb5402a299843515a1feead0a0659006a",
+      "sha256_origem": "c5977b2f65efd9a43abeb80a5b1bdbbbb5402a299843515a1feead0a0659006a",
+      "estado": "inalterado"
+    },
+    {
+      "arquivo": "apptvsim/windows/flutter/CMakeLists.txt",
+      "sha256": "1fe418971b6f41bb35ceb3d64113a835f3f6f171ecaa707bf232492b57a588d6",
+      "sha256_origem": "1fe418971b6f41bb35ceb3d64113a835f3f6f171ecaa707bf232492b57a588d6",
+      "estado": "inalterado"
+    },
+    {
       "arquivo": "apptvsim/windows/flutter/generated_plugin_registrant.cc",
       "sha256": "fb7a3c306fa80139ac20267aa8891aa9a4c299645b7ae49f3486bab170af9e0d",
       "sha256_origem": "fb7a3c306fa80139ac20267aa8891aa9a4c299645b7ae49f3486bab170af9e0d",
@@ -6318,6 +6360,12 @@
       "arquivo": "apptvsim/windows/flutter/generated_plugins.cmake",
       "sha256": "f66f5539b7182183cf95324533adf403e2f1c79564048566006e8db33f11d7a5",
       "sha256_origem": "f66f5539b7182183cf95324533adf403e2f1c79564048566006e8db33f11d7a5",
+      "estado": "inalterado"
+    },
+    {
+      "arquivo": "apptvsim/windows/runner/CMakeLists.txt",
+      "sha256": "34119ec122e36940235ef4bc245fcfb43b6960ed443e28af1a8d833a81209b9e",
+      "sha256_origem": "34119ec122e36940235ef4bc245fcfb43b6960ed443e28af1a8d833a81209b9e",
       "estado": "inalterado"
     },
     {
