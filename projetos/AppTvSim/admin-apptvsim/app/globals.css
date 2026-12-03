@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+:root {
+  --canvas:   #FBFBFA;
+  --surface:  #FFFFFF;
+  --border:   #EAEAEA;
+  --text-1:   #111111;
+  --text-2:   #787774;
+  --text-3:   #ACACAC;
+  --accent:   #111111;
+
+  /* Pastels (skill §4) */
+  --pale-green-bg:  #EDF3EC;
+  --pale-green-fg:  #346538;
+  --pale-red-bg:    #FDEBEC;
+  --pale-red-fg:    #9F2F2D;
+  --pale-blue-bg:   #E1F3FE;
+  --pale-blue-fg:   #1F6C9F;
+  --pale-yellow-bg: #FBF3DB;
+  --pale-yellow-fg: #956400;
+}
+
+@theme inline {
+  --color-background: var(--canvas);
+  --color-foreground: var(--text-1);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  background: var(--canvas);
+  color: var(--text-1);
+  font-family: 'Geist Sans', 'Helvetica Neue', Arial, sans-serif;
+  line-height: 1.6;
+}
+
+/* Inputs base */
+input[type="text"],
+input[type="email"],
+input[type="password"],
+input[type="number"],
+input[type="url"],
+input[type="time"],
+textarea,
+select {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-1);
+  font-size: 14px;
+  padding: 8px 12px;
+  outline: none;
+  transition: border-color 150ms;
+  width: 100%;
+}
+
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--text-1);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-3);
+}
+
+input:disabled,
+textarea:disabled,
+select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Scrollbar discreta */
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }

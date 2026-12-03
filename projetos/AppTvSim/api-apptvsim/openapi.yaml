@@ -1,0 +1,4831 @@
+openapi: 3.1.0
+
+info:
+  title: AppTvSim API
+  description: |
+    API REST do backend Laravel para o app Flutter **TV SIM Brasil**.
+    Contrato definido na issue TV-40. Spec escrita por Filipe, validada por Samuel.
+  version: 1.0.0
+  contact:
+    name: TV SIM Brasil
+    email: app@example.test
+
+servers:
+  - url: http://localhost:8003/api
+    description: Ambiente local
+
+tags:
+  - name: Canais
+    description: |
+      Painel inicial de canais (multi-tenant) — público, sem auth. O grid
+      de canais é a primeira tela do app; o usuário escolhe um canal antes
+      de fazer login. Ver .specs/canais-multi-tenant-painel-inicial.md.
+  - name: Auth
+    description: Registro, login, logout, refresh de token e perfil autenticado
+  - name: Catálogo
+    description: Listagem, busca e navegação por conteúdo
+  - name: Detalhe
+    description: Detalhe de filme ou série, temporadas e episódios
+  - name: Playback
+    description: Geração de URL de stream via o provider de vídeo ativo
+  - name: Shorts
+    description: Feed de conteúdo curto, likes e visualizações
+  - name: Progresso
+    description: Controle de posição de reprodução por conteúdo ou episódio
+  - name: Watchlist
+    description: Lista de "quero assistir" do usuário
+  - name: Usuário
+    description: Perfil, senha, avatar e assinatura
+  - name: Comunidades
+    description: Criar, consultar e editar comunidades
+  - name: Linha
+    description: Feed público estilo Instagram (distinto da Linha privada de comunidade, TV-95)
+  - name: Admin — Upload
+    description: |
+      Fluxo de upload de vídeo via protocolo TUS direto do browser ao provider ativo.
+      Todas as rotas exigem `Authorization: Bearer <token>` de um usuário com role `admin`.
+
+      **Fluxo completo:**
+      1. `POST /admin/upload/session` — cria o vídeo no provider ativo e devolve as credenciais TUS
+      2. Browser faz upload direto ao provider via TUS usando as credenciais recebidas
+      3. `PATCH /admin/upload/link` — vincula o `video_ref` ao content ou episode
+  - name: Admin — Vídeos
+    description: |
+      Organização de vídeos já existentes no provider ativo: listar a biblioteca,
+      buscar por título, pré-visualizar e identificar o que já está vinculado a
+      Content/Episode. Não faz upload — todo envio de arquivo acontece do lado do
+      provider ativo, fora do Laravel (ver Admin — Upload para o fluxo legado de
+      upload direto, hoje sem provider que o implemente).
+  - name: Admin — Canais
+    description: |
+      Canais em que o admin autenticado pode escrever — alimenta o seletor de
+      canal dos formulários de criação de conteúdo/short do admin-apptvsim
+      (`canal` é obrigatório em POST /admin/contents e POST /admin/shorts,
+      ver .specs/canais-multi-tenant-painel-inicial.md, §Admin restrito por
+      canal).
+  - name: Grade Ao Vivo
+    description: |
+      Grade semanal recorrente do Ao Vivo do canal ativo — substitui o mock
+      antigo de múltiplos canais lineares por uma única grade 24h por canal
+      de tenancy. Ver .specs/grade-ao-vivo-horarios.md.
+  - name: Admin — Grade Ao Vivo
+    description: |
+      CRUD da grade semanal do Ao Vivo (`/admin/horarios`). Cada bloco é
+      recorrente por dia da semana (não uma data específica), pertence a um
+      canal e é do tipo `conteudo` (aponta pra um filme/doc ou episódio de
+      série) ou `comercial` (intervalo, sem conteúdo). Editor só escreve nos
+      canais em que administra; leitura exige o mesmo acesso de canal.
+      Autenticação usada tanto pelo painel admin-apptvsim quanto por
+      integrações automatizadas (ex.: gateway externo) — o mesmo login admin
+      Sanctum de sempre, sem mecanismo de service token separado. Ver
+      .specs/grade-ao-vivo-horarios.md.
+
+# ─── Security ────────────────────────────────────────────────────────────────
+
+security: []
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token gerado pelo Laravel Sanctum via POST /auth/login ou /auth/refresh
+
+  # ─── Schemas ─────────────────────────────────────────────────────────────
+
+  schemas:
+
+    AccountProfile:
+      type: object
+      required:
+      - id
+      - name
+      - is_primary
+      - preferred_language
+      - default_quality
+      - autoplay_enabled
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          maxLength: 120
+        avatar_url:
+          type:
+          - string
+          - 'null'
+        is_primary:
+          type: boolean
+        preferred_language:
+          type: string
+          enum:
+          - pt-BR
+          - en-US
+          - es-ES
+        default_quality:
+          type: string
+          enum:
+          - auto
+          - 480p
+          - 720p
+          - 1080p
+        autoplay_enabled:
+          type: boolean
+
+    AccountProfileWrite:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 120
+        avatar_url:
+          type:
+          - string
+          - 'null'
+        preferred_language:
+          type: string
+          enum:
+          - pt-BR
+          - en-US
+          - es-ES
+        default_quality:
+          type: string
+          enum:
+          - auto
+          - 480p
+          - 720p
+          - 1080p
+        autoplay_enabled:
+          type: boolean
+      description: Perfil de consumo da conta autenticada. E-mail, senha e propriedade não
+        podem ser alterados por esta operação.
+
+    GoogleBrowserProof:
+      type: object
+      required: [transaction_id, code_verifier]
+      properties:
+        transaction_id:
+          type: string
+          format: uuid
+        code_verifier:
+          type: string
+          minLength: 43
+          maxLength: 128
+          description: Segredo S256 da instalação; nunca incluir em URLs ou logs.
+        link_code:
+          type: string
+          pattern: '^[0-9]{6}$'
+          description: Usado somente em complete, quando o e-mail já possui conta sem vínculo Google.
+
+
+    # ── Health / readiness ───────────────────────────────────────────────────
+    HealthStatus:
+      type: object
+      required: [name, status, checks]
+      properties:
+        name:
+          type: string
+          example: AppTvSim API
+        status:
+          type: string
+          enum: [ok, degraded]
+          example: ok
+        checks:
+          type: object
+          required: [database, cache]
+          properties:
+            database:
+              type: string
+              enum: [ok, error]
+              example: ok
+            cache:
+              type: string
+              enum: [ok, error]
+              example: ok
+        version:
+          type: ["string", "null"]
+          example: null
+
+    # ── Envelope de erro padrão ──────────────────────────────────────────────
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+              enum:
+                - UNAUTHENTICATED
+                - FORBIDDEN
+                - NOT_FOUND
+                - VALIDATION_ERROR
+                - SUBSCRIPTION_REQUIRED
+                - RATE_LIMITED
+                - SERVER_ERROR
+                - VIDEO_LIBRARY_UNAVAILABLE
+                - VIDEO_METADATA_UNAVAILABLE
+                - CANAL_REQUIRED
+                - CANAL_NOT_FOUND
+            message:
+              type: string
+              example: O campo email é obrigatório.
+            details:
+              type: ["object", "null"]
+              additionalProperties: true
+              example:
+                email: ["O campo email é obrigatório."]
+
+    # ── Paginação ────────────────────────────────────────────────────────────
+    PaginationMeta:
+      type: object
+      required: [next_cursor, has_more]
+      properties:
+        next_cursor:
+          type: ["string", "null"]
+          example: eyJpZCI6MTB9
+        has_more:
+          type: boolean
+          example: true
+        total:
+          type: ["integer", "null"]
+          example: 450
+
+    # ── Canais ───────────────────────────────────────────────────────────────
+    Canal:
+      type: object
+      required: [id, slug, name, logo_url, color, display_order]
+      description: >
+        Um canal/tenant do app — ver .specs/canais-multi-tenant-painel-inicial.md.
+        O grid inicial (pré-login) lista os canais públicos ativos; o usuário
+        escolhe um antes de entrar no login, e toda a experiência autenticada
+        passa a operar dentro desse canal (header X-Canal).
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+          example: tv-sim-brasil
+        name:
+          type: string
+          example: TV Sim Brasil
+        logo_url:
+          type: string
+          description: >
+            URL da logo (tile do grid e header in-app). Pode vir com o
+            prefixo `asset:` apontando pra um asset já empacotado no app,
+            em vez de uma URL de rede.
+          example: "asset:assets/images/app_icon.png"
+        header_logo_url:
+          type: ["string", "null"]
+          description: Wordmark opcional do header — cai em logo_url quando ausente.
+        color:
+          type: string
+          example: "#17C984"
+        tagline:
+          type: ["string", "null"]
+        display_order:
+          type: integer
+          example: 1
+
+    AdminCanal:
+      allOf:
+        - $ref: '#/components/schemas/Canal'
+        - type: object
+          required: [is_active]
+          description: >
+            Forma de Canal usada só em GET /admin/canais — diferente do Canal
+            público, inclui is_active (o admin precisa distinguir canal
+            inativo ao escolher onde criar conteúdo; a rota pública nunca
+            expõe esse campo de propósito).
+          properties:
+            is_active:
+              type: boolean
+
+    # ── Auth ─────────────────────────────────────────────────────────────────
+    UserSummary:
+      type: object
+      required: [id, name, email, subscription_status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Filipe Santos
+        email:
+          type: string
+          format: email
+          example: filipe@exemplo.com
+        avatar_url:
+          type: ["string", "null"]
+          format: uri
+          example: https://cdn.tvsimbrasil.com.br/avatars/uuid.jpg
+        subscription_status:
+          type: string
+          enum: [active, inactive, trial, cancelled]
+          example: active
+
+    PublicUserSummary:
+      type: object
+      required: [id, name]
+      description: >
+        Forma pública de um usuário, exibida para outros usuários (ex.: autor de um
+        post, membro de uma comunidade). Nunca inclui email nem dados de assinatura —
+        isso só é exposto pro próprio usuário via UserSummary.
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Filipe Santos
+        avatar_url:
+          type: ["string", "null"]
+          format: uri
+
+    AuthTokens:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in, expires_at, user]
+      properties:
+        access_token:
+          type: string
+          example: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...
+        refresh_token:
+          type: string
+          example: dGok...
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          description: Segundos até expiração do access_token
+          example: 3600
+        expires_at:
+          type: string
+          format: date-time
+          description: Momento absoluto de expiração do access_token (ISO 8601)
+          example: "2026-06-16T17:00:00Z"
+        user:
+          $ref: '#/components/schemas/UserSummary'
+
+    # ── Catálogo ─────────────────────────────────────────────────────────────
+    ContentCard:
+      type: object
+      required: [id, title, type, thumbnail_url, release_year, is_premium]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          example: Jerusa Defende
+        type:
+          type: string
+          enum: [movie, series]
+        thumbnail_url:
+          type: string
+          format: uri
+        title_artwork_url:
+          type: ["string", "null"]
+          description: Arte de título do programa, preferencialmente com transparência; ausente mantém título em texto.
+          format: uri
+        release_year:
+          type: integer
+          example: 2025
+        duration_minutes:
+          type: ["integer", "null"]
+          description: Preenchido apenas para filmes
+          example: 120
+        rating:
+          type: string
+          example: "14"
+        genres:
+          type: array
+          items:
+            type: string
+          example: [Jurídico, Drama]
+        is_premium:
+          type: boolean
+        published_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Primeira publicação do conteúdo (ISO 8601). Base de "Títulos adicionados recentemente".
+
+    Category:
+      type: object
+      required: [id, name, slug]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Séries
+        slug:
+          type: string
+          example: series
+
+    # ── Detalhe ──────────────────────────────────────────────────────────────
+    CastMember:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          example: Ator Um
+        role:
+          type: ["string", "null"]
+          example: Protagonista
+        photo_url:
+          type: ["string", "null"]
+          format: uri
+
+    WatchProgress:
+      type: object
+      required: [position_seconds, completed]
+      properties:
+        episode_id:
+          type: ["string", "null"]
+          format: uuid
+        position_seconds:
+          type: integer
+          example: 3600
+        completed:
+          type: boolean
+
+    ContentDetail:
+      allOf:
+        - $ref: '#/components/schemas/ContentCard'
+        - type: object
+          required: [synopsis, banner_url]
+          properties:
+            synopsis:
+              type: string
+            banner_url:
+              type: ["string", "null"]
+              format: uri
+            trailer_url:
+              type: ["string", "null"]
+              format: uri
+            cast:
+              type: array
+              items:
+                type: string
+            participants:
+              type: array
+              items:
+                type: string
+            producers:
+              type: array
+              items:
+                type: string
+            rating_descriptors:
+              type: array
+              items:
+                type: string
+            production_company:
+              type: ["string", "null"]
+            rating_reason:
+              type: ["string", "null"]
+            director:
+              type: ["string", "null"]
+            total_seasons:
+              type: ["integer", "null"]
+              description: Preenchido apenas para séries
+            total_episodes:
+              type: ["integer", "null"]
+              description: Preenchido apenas para séries
+            user_progress:
+              anyOf:
+                - $ref: '#/components/schemas/WatchProgress'
+                - type: "null"
+            in_watchlist:
+              type: boolean
+
+    Season:
+      type: object
+      required: [season_number, episode_count]
+      properties:
+        season_number:
+          type: integer
+          example: 1
+        episode_count:
+          type: integer
+          example: 8
+        release_year:
+          type: ["integer", "null"]
+
+    Episode:
+      type: object
+      required: [id, episode_number, title, duration_minutes]
+      properties:
+        id:
+          type: string
+          format: uuid
+        episode_number:
+          type: integer
+          example: 1
+        title:
+          type: string
+          example: Piloto
+        synopsis:
+          type: ["string", "null"]
+        duration_minutes:
+          type: integer
+          example: 45
+        thumbnail_url:
+          type: ["string", "null"]
+          format: uri
+        user_progress:
+          anyOf:
+            - $ref: '#/components/schemas/WatchProgress'
+            - type: "null"
+
+    # ── Grade Ao Vivo ────────────────────────────────────────────────────────
+    HorarioContent:
+      type: object
+      required: [id, title, type, thumbnail_url]
+      description: >
+        Presente só quando type=conteudo e o bloco aponta direto pra um
+        Content (filme/doc) — nunca junto de episode.
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        type:
+          type: string
+          enum: [movie, doc, short]
+        thumbnail_url:
+          type: ["string", "null"]
+          format: uri
+
+    HorarioEpisode:
+      type: object
+      required: [id, content_id, title, number, thumbnail_url, series_title, season_number]
+      description: >
+        Presente só quando type=conteudo e o bloco aponta pra um episódio
+        específico de série — nunca junto de content.
+      properties:
+        id:
+          type: string
+          format: uuid
+        content_id:
+          type: string
+          format: uuid
+          description: UUID da série-mãe usado no endpoint de playback do episódio.
+        title:
+          type: string
+        number:
+          type: integer
+          example: 5
+        thumbnail_url:
+          type: ["string", "null"]
+          format: uri
+        series_title:
+          type: ["string", "null"]
+        season_number:
+          type: ["integer", "null"]
+
+    Horario:
+      type: object
+      required: [id, type, day_of_week, start_time, end_time, content, episode]
+      description: >
+        Um bloco da grade semanal do canal. Recorrente por day_of_week — não
+        representa uma data específica, se repete toda semana. type=conteudo
+        tem exatamente um de content/episode preenchido (nunca os dois,
+        nunca nenhum); type=comercial tem os dois sempre nulos. video_ref não
+        é exposto aqui — reprodução passa por /playback/*.
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [conteudo, comercial]
+        day_of_week:
+          type: integer
+          minimum: 0
+          maximum: 6
+          description: 0=domingo ... 6=sábado (mesma convenção de Carbon::dayOfWeek)
+          example: 1
+        start_time:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          example: "20:30"
+        end_time:
+          type: string
+          description: >
+            Fim persistido do bloco. Em type=conteudo é calculado pelo
+            servidor com a duração real do vídeo e pode incluir segundos;
+            em type=comercial é o fim editorial informado pelo admin.
+            "24:00"/"24:00:00" fecha exatamente na virada e nenhum bloco
+            cruza pro day_of_week seguinte.
+          pattern: '^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$|^24:00(?::00)?$'
+          example: "22:30:13"
+        content:
+          anyOf:
+            - $ref: '#/components/schemas/HorarioContent'
+            - type: "null"
+        episode:
+          anyOf:
+            - $ref: '#/components/schemas/HorarioEpisode'
+            - type: "null"
+
+    AdminHorario:
+      allOf:
+        - $ref: '#/components/schemas/Horario'
+        - type: object
+          required: [is_active, updated_at]
+          description: >
+            Forma de Horario usada só em /admin/horarios — inclui is_active e
+            updated_at, que a grade pública/app (/schedule) não expõe.
+          properties:
+            is_active:
+              type: boolean
+            updated_at:
+              type: string
+              format: date-time
+
+    # ── Playback ─────────────────────────────────────────────────────────────
+    Subtitle:
+      type: object
+      required: [language, label, url]
+      properties:
+        language:
+          type: string
+          example: pt-BR
+        label:
+          type: string
+          example: Português (Brasil)
+        url:
+          type: string
+          format: uri
+
+    PlaybackUrl:
+      type: object
+      required: [stream_url, expires_at]
+      properties:
+        stream_url:
+          type: string
+          format: uri
+          description: URL de stream do provider ativo. Não cachear além de expires_at.
+          example: https://player.tvsimbrasil.com.br/hls/abc-guid/master.m3u8?token=abc&expires=1718640000
+        expires_at:
+          type: string
+          format: date-time
+          description: >-
+            Validade efetiva da stream_url entregue, contada a partir da emissão do
+            token (não do momento da requisição: uma URL vinda do cache pode estar
+            perto de expirar). Sempre presente. Renove antes desse instante ou ao
+            receber 403 da mídia, usando refresh=true.
+          example: "2026-06-16T16:00:00Z"
+        drm_token:
+          type: ["string", "null"]
+        subtitles:
+          type: array
+          items:
+            $ref: '#/components/schemas/Subtitle'
+
+    # ── Biblioteca de vídeo (organização, Admin — Vídeos) ────────────────────
+    VideoLibraryItem:
+      type: object
+      description: >-
+        Item da biblioteca do provider ativo, enriquecido com vínculo a
+        Content/Episode existentes (cruzado por `video_ref` no lado do
+        Laravel — o provider não sabe nada sobre esse vínculo).
+      required:
+        - id
+        - title
+        - status
+        - duration_seconds
+        - width
+        - height
+        - poster_url
+        - created_at
+        - organized
+        - linked_to
+      properties:
+        id:
+          type: string
+          description: ID do vídeo no provider ativo (= `video_ref` quando vinculado)
+          example: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+        title:
+          type: string
+        status:
+          type: string
+          description: Status normalizado — um status bruto desconhecido do provider vira `error` em vez de quebrar a listagem
+          enum: [queued, processing, ready, error]
+        duration_seconds:
+          type: ["number", "null"]
+        width:
+          type: ["integer", "null"]
+        height:
+          type: ["integer", "null"]
+        poster_url:
+          type: ["string", "null"]
+          format: uri
+        created_at:
+          type: ["string", "null"]
+          format: date-time
+        organized:
+          type: boolean
+          description: "`true` quando `linked_to` não está vazio"
+        linked_to:
+          type: array
+          description: Todos os registros vinculados a este vídeo — o mesmo `video_ref` pode estar em mais de um, por exemplo Content e Episode ao mesmo tempo
+          items:
+            type: object
+            required: [type, uuid, title]
+            properties:
+              type:
+                type: string
+                enum: [content, episode]
+              uuid:
+                type: string
+                format: uuid
+              title:
+                type: string
+
+    # ── Shorts ───────────────────────────────────────────────────────────────
+    ShortRelatedContent:
+      type: object
+      required: [id, title, type]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        type:
+          type: string
+          enum: [movie, series]
+
+    Short:
+      type: object
+      required: [id, video_url, duration_seconds, likes_count, views_count, user_liked]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: ["string", "null"]
+          example: Cena épica - Jerusa Defende
+        video_url:
+          type: string
+          format: uri
+          description: URL HLS resolvida pelo provider de vídeo ativo.
+          example: https://player.tvsimbrasil.com.br/hls/abc-guid/master.m3u8
+        thumbnail_url:
+          type: ["string", "null"]
+          format: uri
+        duration_seconds:
+          type: integer
+          maximum: 30
+          example: 30
+        likes_count:
+          type: integer
+          example: 1240
+        views_count:
+          type: integer
+          example: 50000
+        user_liked:
+          type: boolean
+        synopsis:
+          type: string
+          example: Trecho rápido do programa.
+        creator:
+          type: ["string", "null"]
+          example: TV Sim Brasil
+        hashtags:
+          type: array
+          items:
+            type: string
+          example: ["comedia", "bastidores"]
+        related_content:
+          anyOf:
+            - $ref: '#/components/schemas/ShortRelatedContent'
+            - type: "null"
+
+    # ── Progresso ────────────────────────────────────────────────────────────
+    ProgressEntry:
+      type: object
+      required: [content, progress]
+      properties:
+        content:
+          type: object
+          required: [id, title, type, thumbnail_url]
+          properties:
+            id:
+              type: string
+              format: uuid
+            title:
+              type: string
+            type:
+              type: string
+              enum: [movie, series]
+            thumbnail_url:
+              type: ["string", "null"]
+              format: uri
+        last_watched_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Nulo quando não há progresso registrado
+        progress:
+          type: object
+          required: [position_seconds, completed]
+          properties:
+            episode_id:
+              type: ["string", "null"]
+              format: uuid
+            episode_number:
+              type: ["integer", "null"]
+            season_number:
+              type: ["integer", "null"]
+            position_seconds:
+              type: integer
+            duration_seconds:
+              type: ["integer", "null"]
+            percent_complete:
+              type: ["integer", "null"]
+              minimum: 0
+              maximum: 100
+            completed:
+              type: boolean
+            revision:
+              type: integer
+              minimum: 0
+              description: Revisão remota monotônica; zero sem registro. Não é versão local do aparelho.
+            cleared:
+              type: boolean
+              description: Registro lógico removido; revisão é preservada para recusar pendências antigas.
+
+    # ── Watchlist ────────────────────────────────────────────────────────────
+    WatchlistEntry:
+      type: object
+      required: [id, content, added_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        content:
+          $ref: '#/components/schemas/ContentCard'
+        added_at:
+          type: string
+          format: date-time
+
+    # ── Usuário ──────────────────────────────────────────────────────────────
+    UserProfile:
+      allOf:
+        - $ref: '#/components/schemas/UserSummary'
+        - type: object
+          properties:
+            is_admin:
+              type: boolean
+              description: Verdadeiro somente para contas promovidas no painel administrativo
+            admin_role:
+              type: ["string", "null"]
+              enum: [super_admin, editor, viewer, null]
+              description: Papel administrativo; nulo para usuários comuns
+            created_at:
+              type: string
+              format: date-time
+
+    SubscriptionPlan:
+      type: object
+      required: [id, name, price_brl, billing_cycle]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Premium
+        price_brl:
+          type: string
+          example: "29.90"
+        billing_cycle:
+          type: string
+          enum: [monthly, yearly]
+
+    Subscription:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [active, inactive, trial, cancelled]
+        plan:
+          anyOf:
+            - $ref: '#/components/schemas/SubscriptionPlan'
+            - type: "null"
+        started_at:
+          type: ["string", "null"]
+          format: date-time
+        renews_at:
+          type: ["string", "null"]
+          format: date-time
+        cancel_at:
+          type: ["string", "null"]
+          format: date-time
+
+    # ── Comunidades ──────────────────────────────────────────────────────────
+    Community:
+      type: object
+      required: [id, name, visibility]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Fãs de Jerusa Defende
+        description:
+          type: ["string", "null"]
+        visibility:
+          type: string
+          enum: [public, private]
+        member_count:
+          type: integer
+          example: 128
+        is_admin:
+          type: boolean
+          description: Se o usuário autenticado da requisição é admin ativo desta comunidade
+        created_at:
+          type: string
+          format: date-time
+
+    CommunityMember:
+      type: object
+      required: [user, role, status]
+      properties:
+        user:
+          $ref: '#/components/schemas/PublicUserSummary'
+        role:
+          type: string
+          enum: [admin, member]
+        status:
+          type: string
+          enum: [active, invited, requested]
+        joined_at:
+          type: ["string", "null"]
+          format: date-time
+
+    CommunityPost:
+      type: object
+      required: [id, community_id, user, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        community_id:
+          type: string
+          format: uuid
+        user:
+          $ref: '#/components/schemas/PublicUserSummary'
+        body:
+          type: ["string", "null"]
+        media_url:
+          type: ["string", "null"]
+          format: uri
+        media_type:
+          type: ["string", "null"]
+          enum: [image, video, null]
+        repost_of:
+          oneOf:
+            - $ref: '#/components/schemas/CommunityRepostSummary'
+            - type: "null"
+          description: >-
+            Presente quando o post é um repost de short (funcionalidade de
+            criação descontinuada — só posts históricos ainda têm este
+            campo). `body`/`media_url`/`media_type` ficam nulos nesse caso —
+            o conteúdo vem do short referenciado.
+        views_count:
+          type: integer
+          example: 340
+        created_at:
+          type: string
+          format: date-time
+
+    CommunityRepostSummary:
+      type: object
+      required: [id, title]
+      description: Resumo do short repostado, suficiente pra renderizar o card na Linha.
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        thumbnail_url:
+          type: ["string", "null"]
+          format: uri
+        type:
+          type: string
+          enum: [short]
+
+    CommunityMembership:
+      type: object
+      required: [community_id, role, status]
+      description: A relação do usuário autenticado com uma comunidade específica.
+      properties:
+        community_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [admin, member]
+        status:
+          type: string
+          enum: [active, invited, requested]
+        joined_at:
+          type: ["string", "null"]
+          format: date-time
+
+    CommunityTrendingPost:
+      type: object
+      required: [post, score]
+      properties:
+        post:
+          $ref: '#/components/schemas/CommunityPost'
+        score:
+          type: number
+          example: 12.5
+
+    # ── Linha (feed público) ────────────────────────────────────────────────
+    LinhaPost:
+      type: object
+      required: [id, author_name, likes_count, user_liked]
+      properties:
+        id:
+          type: string
+          format: uuid
+        author_name:
+          type: string
+          example: Jerusa Drummond
+        author_avatar_url:
+          type: ["string", "null"]
+          format: uri
+        body:
+          type: ["string", "null"]
+        media_url:
+          type: ["string", "null"]
+          format: uri
+        media_type:
+          type: ["string", "null"]
+          enum: [image, video, null]
+        likes_count:
+          type: integer
+          example: 482
+        user_liked:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        comments_count:
+          type: integer
+          example: 12
+
+    LinhaComment:
+      type: object
+      required: [id, is_deleted, likes_count, user_liked, replies_count, can_delete, replies]
+      properties:
+        id:
+          type: string
+          format: uuid
+        body:
+          description: "`null` quando `is_deleted` — o comentário virou placeholder, mas as respostas continuam preservadas."
+          type: ["string", "null"]
+        is_deleted:
+          type: boolean
+        parent_comment_id:
+          type: ["string", "null"]
+          format: uuid
+        author:
+          description: "`null` quando `is_deleted`."
+          allOf:
+            - $ref: '#/components/schemas/PublicUserSummary'
+          nullable: true
+        created_at:
+          type: ["string", "null"]
+          format: date-time
+        likes_count:
+          type: integer
+          example: 3
+        user_liked:
+          type: boolean
+        replies_count:
+          type: integer
+          example: 1
+        can_delete:
+          type: boolean
+        replies:
+          type: array
+          items: { $ref: '#/components/schemas/LinhaComment' }
+
+    # ── Admin Upload ─────────────────────────────────────────────────────────
+    TusHeaders:
+      type: object
+      description: |
+        Headers que o cliente deve enviar ao endpoint TUS do provider ativo.
+        A credencial do provider nunca é exposta — apenas a assinatura
+        calculada pelo servidor. Formato ilustrativo (shape do provider legado,
+        removido) — nenhum provider ativo hoje implementa `VideoUploadProvider`.
+      required:
+        - AuthorizationSignature
+        - AuthorizationExpire
+        - VideoId
+        - LibraryId
+      properties:
+        AuthorizationSignature:
+          type: string
+          description: Assinatura da requisição (hexadecimal)
+          example: a1b2c3d4e5f6...
+        AuthorizationExpire:
+          type: integer
+          format: int64
+          description: Unix timestamp de expiração da assinatura (padrão 4 horas a partir da criação)
+          example: 1751072400
+        VideoId:
+          type: string
+          description: ID do vídeo criado no provider
+          example: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+        LibraryId:
+          type: string
+          description: ID da biblioteca/coleção configurada no servidor
+          example: "123456"
+
+    UploadSession:
+      type: object
+      description: Credenciais para upload TUS direto do browser ao provider ativo
+      required:
+        - guid
+        - tus_upload_url
+        - tus_headers
+        - expires_at
+      properties:
+        guid:
+          type: string
+          description: ID do vídeo no provider (= `video_ref` a ser salvo após o upload)
+          example: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+        tus_upload_url:
+          type: string
+          format: uri
+          description: Endpoint TUS do provider para upload binário direto
+          example: https://example-video-provider.test/tusupload
+        tus_headers:
+          $ref: '#/components/schemas/TusHeaders'
+        expires_at:
+          type: string
+          format: date-time
+          description: Momento em que as credenciais TUS expiram (ISO 8601)
+          example: "2026-06-26T22:00:00Z"
+
+  # ─── Parâmetros reutilizáveis ────────────────────────────────────────────
+
+  parameters:
+    AccountProfileHeader:
+      name: X-Profile
+      in: header
+      required: false
+      description: UUID de perfil pertencente à conta autenticada. Ausente usa o principal
+        para compatibilidade. Perfil inexistente ou de outra conta retorna 404; nunca altera
+        credenciais ou a seleção de outro dispositivo.
+      schema:
+        type: string
+        format: uuid
+    XCanalHeader:
+      name: X-Canal
+      in: header
+      required: true
+      description: >
+        UUID ou slug do canal ativo. Obrigatório em toda operação do grupo
+        escopado do app (catálogo, detalhe, playback, shorts, progresso,
+        watchlist) — resolvido pelo grid de canais (GET /canais) antes do
+        login, trocável sem novo login. Rotas de auth, usuário, comunidades
+        e Linha não exigem este header (ver
+        .specs/canais-multi-tenant-painel-inicial.md).
+      schema:
+        type: string
+      example: tv-sim-brasil
+
+  # ─── Responses reutilizáveis ─────────────────────────────────────────────
+
+  responses:
+    CanalRequired:
+      description: Header X-Canal ausente
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: CANAL_REQUIRED
+              message: Header X-Canal é obrigatório.
+              details: null
+
+    CanalNotFound:
+      description: Canal informado em X-Canal não existe, está inativo ou é privado
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: CANAL_NOT_FOUND
+              message: Canal não encontrado ou inativo.
+              details: null
+
+    Unauthenticated:
+      description: Token ausente ou inválido
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: UNAUTHENTICATED
+              message: Token inválido ou expirado.
+              details: null
+
+    Forbidden:
+      description: Usuário autenticado sem permissão para esta operação
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: FORBIDDEN
+              message: Você não tem permissão para executar esta ação.
+              details: null
+
+    NotFound:
+      description: Recurso não encontrado
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: NOT_FOUND
+              message: Recurso não encontrado.
+              details: null
+
+    ValidationError:
+      description: Dados de entrada inválidos
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Os dados fornecidos são inválidos.
+              details:
+                field: ["Mensagem de erro do campo."]
+
+# ─── Paths ───────────────────────────────────────────────────────────────────
+
+paths:
+
+  /auth/google/browser/start:
+    servers:
+      - url: https://api-streaming.tvsimbrasil.com.br/api
+    post:
+      tags: [Auth]
+      summary: Inicia uma transação de login Google pelo navegador externo
+      operationId: startGoogleBrowserLogin
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code_challenge, device_name]
+              properties:
+                code_challenge:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{43}$'
+                device_name:
+                  type: string
+                  maxLength: 100
+      responses:
+        '201':
+          description: Ticket temporário para abrir no navegador. Expiração em cinco minutos.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [transaction_id, browser_url, expires_at]
+                    properties:
+                      transaction_id: {type: string, format: uuid}
+                      browser_url: {type: string, format: uri}
+                      expires_at: {type: string, format: date-time}
+        '422': {description: Dados inválidos}
+        '429': {description: Limite de tentativas}
+        '503': {description: Fluxo desativado ou não configurado}
+
+  /auth/google/browser/complete:
+    servers:
+      - url: https://api-streaming.tvsimbrasil.com.br/api
+    post:
+      tags: [Auth]
+      summary: Consulta ou consome a transação; entrega sessão apenas à instalação iniciadora
+      operationId: completeGoogleBrowserLogin
+      security:
+        - {}
+        - BearerAuth: []
+      description: |
+        Consultar a cada três segundos somente em primeiro plano. O bearer de acesso é opcional
+        para aprovar o vínculo com a própria conta já autenticada. Nunca enviar refresh token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GoogleBrowserProof'
+      responses:
+        '200':
+          description: Sessão de usuário existente, transação consumida uma única vez
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AuthTokens'
+        '201': {description: Mesma resposta de sessão, conta criada}
+        '202': {description: 'Ainda pendente: data.status = pending'}
+        '400': {description: Transação ou verificador inválido}
+        '403': {description: Conta suspensa}
+        '409': {description: Vínculo exige confirmação, conflito ou tentativa finalizada}
+        '410': {description: Tentativa expirada}
+        '422': {description: Código de confirmação inválido}
+        '429': {description: Limite de tentativas ou códigos atingido}
+        '503': {description: Fluxo desativado}
+
+  /auth/google/browser/cancel:
+    servers:
+      - url: https://api-streaming.tvsimbrasil.com.br/api
+    post:
+      tags: [Auth]
+      summary: Cancela a tentativa e apaga sua identidade temporária
+      operationId: cancelGoogleBrowserLogin
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GoogleBrowserProof'
+      responses:
+        '200': {description: Cancelada}
+        '400': {description: Verificador inválido}
+        '410': {description: Tentativa expirada}
+        '429': {description: Limite de tentativas}
+        '503': {description: Fluxo desativado}
+
+  /auth/google/browser/link-code:
+    servers:
+      - url: https://api-streaming.tvsimbrasil.com.br/api
+    post:
+      tags: [Auth]
+      summary: Envia código à conta existente para confirmar vínculo com Google
+      operationId: sendGoogleBrowserLinkCode
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GoogleBrowserProof'
+      responses:
+        '200': {description: Código enviado}
+        '400': {description: Verificador inválido}
+        '409': {description: Tentativa ou vínculo indisponível}
+        '410': {description: Tentativa expirada}
+        '429': {description: Cinco códigos errados ou reenvio antes de um minuto}
+        '503': {description: Falha de envio ou fluxo desativado}
+
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # CANAIS
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /canais:
+    get:
+      tags: [Canais]
+      summary: Listar canais públicos ativos
+      description: Grid inicial do app (pré-login) — ordenado por display_order.
+      operationId: canaisList
+      security: []
+      responses:
+        "200":
+          description: Lista de canais
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Canal'
+
+  /canais/{idOrSlug}:
+    get:
+      tags: [Canais]
+      summary: Branding de um canal (por uuid ou slug)
+      description: >
+        Usado pelo cliente pra revalidar logo/cor em segundo plano enquanto
+        o usuário está dentro do canal (a seleção fica persistida
+        localmente; isso é só uma revalidação, não o caminho principal de
+        leitura).
+      operationId: canalShow
+      security: []
+      parameters:
+        - name: idOrSlug
+          in: path
+          required: true
+          schema:
+            type: string
+          example: tv-sim-brasil
+      responses:
+        "200":
+          description: Canal encontrado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Canal'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  /resolve/content/{uuid}:
+    get:
+      tags: [Canais]
+      summary: Resolver a que canal um conteúdo pertence
+      description: >
+        Fallback pra deep link compartilhado sem o slug do canal no path
+        (formato antigo) — devolve o tipo do conteúdo e o canal dono, pro
+        app setar o contexto certo antes de abrir. Só resolve conteúdo
+        publicado de canal ativo e público; 404 genérico tanto pra
+        inexistente quanto pra canal privado (não distingue, pra não vazar
+        existência de conteúdo de canal privado).
+      operationId: resolveContent
+      security: []
+      parameters:
+        - name: uuid
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Conteúdo resolvido
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [type, canal]
+                    properties:
+                      type:
+                        type: string
+                        enum: [movie, series, doc, short, miniseries]
+                      canal:
+                        $ref: '#/components/schemas/Canal'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # AUTH
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Criar conta
+      operationId: authRegister
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password, password_confirmation]
+              properties:
+                name:
+                  type: string
+                  example: Filipe Santos
+                email:
+                  type: string
+                  format: email
+                  example: filipe@exemplo.com
+                password:
+                  type: string
+                  minLength: 8
+                  example: senhaSegura123!
+                password_confirmation:
+                  type: string
+                  example: senhaSegura123!
+      responses:
+        "201":
+          description: Conta criada com sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AuthTokens'
+        "422":
+          description: Dados inválidos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: VALIDATION_ERROR
+                  message: O campo email já está em uso.
+                  details:
+                    email: ["O campo email já está em uso."]
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Autenticar usuário
+      operationId: authLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+      responses:
+        "200":
+          description: Login bem-sucedido
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AuthTokens'
+        "401":
+          description: Credenciais inválidas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: UNAUTHENTICATED
+                  message: Credenciais inválidas.
+                  details: null
+        "422":
+          description: Dados inválidos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Invalidar token atual
+      operationId: authLogout
+      security:
+        - BearerAuth: []
+      responses:
+        "204":
+          description: Logout realizado (sem body)
+        "401":
+          description: Token inválido ou ausente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Renovar access token
+      operationId: authRefresh
+      description: Enviar o refresh_token no body. Não requer Bearer token — o interceptor não precisa tratar esse endpoint de forma especial.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token:
+                  type: string
+                  example: dGok...
+      responses:
+        "200":
+          description: Novos tokens gerados
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AuthTokens'
+        "401":
+          description: Refresh token inválido ou expirado — redirecionar para login
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Usuário autenticado
+      operationId: authMe
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Dados do usuário logado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/UserSummary'
+        "401":
+          description: Não autenticado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Solicitar código de redefinição de senha
+      operationId: authForgotPassword
+      description: Envia email com um código numérico de 6 dígitos (válido por 10 minutos) se o endereço existir. Sempre retorna 200 para não vazar existência de contas.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: filipe@exemplo.com
+      responses:
+        "200":
+          description: Resposta idêntica independente de o email existir ou não
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+                        example: "Se o endereço existir, um código foi enviado."
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Concluir redefinição de senha com o código recebido por email
+      operationId: authResetPassword
+      description: |
+        Valida o código de 6 dígitos enviado por `/auth/forgot-password` e define a nova senha.
+        O código expira em 10 minutos e é invalidado após 5 tentativas erradas (é preciso pedir um novo via `/auth/forgot-password`).
+        Ao ter sucesso, todas as sessões (access + refresh tokens) do usuário são revogadas.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code, password, password_confirmation]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: filipe@exemplo.com
+                code:
+                  type: string
+                  pattern: '^\d{6}$'
+                  example: "482913"
+                password:
+                  type: string
+                  format: password
+                  minLength: 8
+                password_confirmation:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: Senha redefinida com sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+                        example: "Senha redefinida com sucesso. Faça login novamente."
+        "422":
+          description: Código inválido/expirado/esgotado ou dados de entrada inválidos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: VALIDATION_ERROR
+                  message: The given data was invalid.
+                  details:
+                    code: ["Código inválido ou expirado."]
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # CATÁLOGO
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /catalog:
+    get:
+      tags: [Catálogo]
+      summary: Listar conteúdo com filtros
+      operationId: catalogList
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: include_previews
+          in: query
+          description: False retorna metadados e capas sem consultar o Player para emitir prévias. Omitido preserva o comportamento móvel existente.
+          schema: {type: boolean, default: true}
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: category_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [movie, series]
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [title, release_date, popularity]
+            default: popularity
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Lista paginada de conteúdo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ContentCard'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /catalog/featured:
+    get:
+      tags: [Catálogo]
+      summary: Destaques do home (banner rotativo)
+      operationId: catalogFeatured
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+      responses:
+        "200":
+          description: Lista de conteúdos em destaque com campos do banner (banner_url, synopsis)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ContentDetail'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+
+  /catalog/categories:
+    get:
+      tags: [Catálogo]
+      summary: Listar categorias/gêneros disponíveis
+      operationId: catalogCategories
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+      responses:
+        "200":
+          description: Lista de categorias
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Category'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+
+  /catalog/new-releases:
+    get:
+      tags: [Catálogo]
+      summary: Lançamentos recentes
+      operationId: catalogNewReleases
+      description: |
+        Sem `days`, ordena por ano de lançamento. Com `days`, traz só o que foi
+        publicado nos últimos N dias, do mais recente para o mais antigo.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: include_previews
+          in: query
+          description: False retorna metadados e capas sem consultar o Player para emitir prévias. Omitido preserva o comportamento móvel existente.
+          schema: {type: boolean, default: true}
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: days
+          in: query
+          description: Janela em dias desde a publicação (1–365). A Busca usa 30.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Lista paginada de lançamentos
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ContentCard'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+
+  /catalog/trending:
+    get:
+      tags: [Catálogo]
+      summary: Conteúdo em alta (Top 10)
+      operationId: catalogTrending
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: include_previews
+          in: query
+          description: False retorna metadados e capas sem consultar o Player para emitir prévias. Omitido preserva o comportamento móvel existente.
+          schema: {type: boolean, default: true}
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Lista paginada de trending
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ContentCard'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+
+  /catalog/search:
+    get:
+      tags: [Catálogo]
+      summary: Buscar conteúdo por título ou ator
+      operationId: catalogSearch
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: include_previews
+          in: query
+          description: False retorna metadados e capas sem consultar o Player para emitir prévias. Omitido preserva o comportamento móvel existente.
+          schema: {type: boolean, default: true}
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+          description: Termo de busca
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Resultados da busca
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ContentCard'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # DETALHE
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /content/{id}:
+    get:
+      tags: [Detalhe]
+      summary: Detalhe de filme ou série
+      operationId: contentDetail
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Detalhe do conteúdo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ContentDetail'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          description: Conteúdo não encontrado — inclusive se pertencer a outro canal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /content/{id}/seasons:
+    get:
+      tags: [Detalhe]
+      summary: Temporadas de uma série
+      operationId: contentSeasons
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Lista de temporadas (pode ser vazia)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Season'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  /content/{id}/seasons/{season_number}/episodes:
+    get:
+      tags: [Detalhe]
+      summary: Episódios de uma temporada
+      operationId: contentEpisodes
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: season_number
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: Lista de episódios da temporada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Episode'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # GRADE AO VIVO
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /schedule:
+    get:
+      tags: [Grade Ao Vivo]
+      summary: Grade semanal do Ao Vivo do canal ativo
+      operationId: schedule
+      description: >
+        Blocos ativos da grade recorrente do canal resolvido via X-Canal,
+        ordenados por dia da semana e horário. Bloco conteudo cujo
+        content/episode não está publicado (ou foi removido) some sozinho da
+        resposta, em vez de aparecer com content/episode nulo. Sem
+        paginação — uma semana inteira é pequena. Espelhada, sem
+        autenticação, em GET /public/schedule (mesmo formato de resposta,
+        pros canais parceiros sem login).
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: day
+          in: query
+          required: false
+          description: Filtra por um dia da semana (0=domingo ... 6=sábado). Omitido retorna a semana inteira.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 6
+      responses:
+        "200":
+          description: Grade do canal (pode ser vazia se ainda não publicaram nada)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Horario'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /public/schedule:
+    get:
+      tags: [Grade Ao Vivo]
+      summary: Grade semanal do Ao Vivo — sem autenticação
+      operationId: publicSchedule
+      description: >
+        Espelho de GET /schedule sem exigir login — alimenta canais
+        parceiros que não exigem autenticação no launcher (ver descrição do
+        grupo /public/* de catálogo). Mesmo formato de resposta.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: day
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 6
+      responses:
+        "200":
+          description: Grade do canal (pode ser vazia se ainda não publicaram nada)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Horario'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # PLAYBACK
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /playback/{content_id}/url:
+    post:
+      tags: [Playback]
+      summary: Gerar URL assinada para filme
+      operationId: playbackMovieUrl
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: content_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                quality:
+                  type: string
+                  enum: [auto, "1080p", "720p", "480p", "360p"]
+                  default: auto
+                refresh:
+                  type: boolean
+                  default: false
+                  description: >-
+                    Opcional. Pede uma URL nova em vez da guardada em cache (ex.: a
+                    anterior expirou e o player recebeu 403). Uma emissão por vídeo por
+                    vez; se outra renovação do mesmo vídeo terminou enquanto este pedido esperava, devolve essa (senão emite outra). Limite de
+                    3 renovações por usuário+vídeo a cada 10 min (429 com Retry-After).
+                    Clientes que não enviam o campo não mudam de comportamento.
+      responses:
+        "200":
+          description: URL assinada gerada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PlaybackUrl'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "402":
+          description: Assinatura necessária para conteúdo premium
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: SUBSCRIPTION_REQUIRED
+                  message: Assine um plano para assistir a este conteúdo.
+                  details:
+                    upgrade_url: https://tvsimbrasil.com.br/planos
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "404":
+          description: Conteúdo não encontrado — inclusive se pertencer a outro canal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /playback/{content_id}/episodes/{episode_id}/url:
+    post:
+      tags: [Playback]
+      summary: Gerar URL assinada para episódio
+      operationId: playbackEpisodeUrl
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: content_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: episode_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                quality:
+                  type: string
+                  enum: [auto, "1080p", "720p", "480p", "360p"]
+                  default: auto
+                refresh:
+                  type: boolean
+                  default: false
+                  description: >-
+                    Opcional. Pede uma URL nova em vez da guardada em cache (ex.: a
+                    anterior expirou e o player recebeu 403). Uma emissão por vídeo por
+                    vez; se outra renovação do mesmo vídeo terminou enquanto este pedido esperava, devolve essa (senão emite outra). Limite de
+                    3 renovações por usuário+vídeo a cada 10 min (429 com Retry-After).
+                    Clientes que não enviam o campo não mudam de comportamento.
+      responses:
+        "200":
+          description: URL assinada do episódio gerada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PlaybackUrl'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "402":
+          description: Assinatura necessária
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          description: Conteúdo ou episódio não encontrado — inclusive se pertencer a outro canal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # SHORTS
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /shorts/feed:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    get:
+      tags: [Shorts]
+      summary: Feed paginado de shorts
+      operationId: shortsFeed
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 10
+            maximum: 50
+      responses:
+        "200":
+          description: Feed de shorts (pode ser vazio)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Short'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+
+  /shorts/{id}:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    get:
+      tags: [Shorts]
+      summary: Detalhe de um short
+      operationId: shortDetail
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Short encontrado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Short'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          description: Short não encontrado — inclusive se pertencer a outro canal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /shorts/{id}/view:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    post:
+      tags: [Shorts]
+      summary: Registrar visualização de short
+      description: Fire-and-forget — app não precisa tratar erro de resposta.
+      operationId: shortsView
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Visualização registrada (sem body)
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+
+  /shorts/{id}/interest:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    put:
+      tags: [Shorts]
+      summary: Tenho / não tenho interesse
+      description: |
+        Uma opinião por usuário por Short (mudar de ideia sobrescreve).
+        `not_interested` tira o Short do feed desse usuário.
+      operationId: shortsInterest
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties:
+                value:
+                  type: string
+                  enum: [interested, not_interested]
+                reason:
+                  type: string
+                  enum: [video, topic, program]
+                  description: |
+                    Só com `not_interested` (padrão `video`). `topic` e `program`
+                    rebaixam — sem remover — Shorts com as mesmas hashtags ou do
+                    mesmo programa vinculado; `video` pesa pouco e só rebaixa
+                    com repetição. O peso cai à metade a cada 30 dias e some em 90.
+                note:
+                  type: string
+                  maxLength: 280
+                  description: |
+                    Opcional, com `not_interested`: o que a pessoa não curtiu, nas
+                    palavras dela. As palavras rebaixam Shorts com hashtags, título
+                    ou descrição parecidos e entram no resumo da equipe.
+      responses:
+        "200":
+          description: Opinião registrada
+        "404":
+          description: Short inexistente, despublicado ou de outro canal
+        "422":
+          description: Valor inválido
+
+    delete:
+      tags: [Shorts]
+      summary: Desfazer opinião (toque acidental)
+      operationId: shortsInterestClear
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Opinião removida; o Short volta ao feed
+
+  /shorts/{id}/report:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    post:
+      tags: [Shorts]
+      summary: Denunciar Short
+      description: |
+        Idempotente (1 denúncia por usuário por Short). Entra como `pending`
+        para revisão e o Short sai do feed de quem denunciou.
+      operationId: shortsReport
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  enum: [spam, offensive, misleading, inappropriate, other]
+      responses:
+        "200":
+          description: Denúncia registrada (ou já existia)
+        "404":
+          description: Short inexistente, despublicado ou de outro canal
+        "422":
+          description: Motivo inválido
+
+    delete:
+      tags: [Shorts]
+      summary: Retirar denúncia (toque acidental)
+      description: Só retira se ainda estiver `pending`; `withdrawn` diz se retirou.
+      operationId: shortsReportWithdraw
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Resultado da retirada
+
+  /admin/shorts/feedback-summary:
+    get:
+      tags: [Admin]
+      summary: Reclamações semelhantes (resumo para a equipe)
+      description: |
+        Junta "Não tenho interesse" e denúncias de todos os usuários: Shorts
+        com mais recusas (por motivo), últimos textos escritos e as palavras
+        que mais se repetem nos textos. Filtra pelos canais do admin.
+      operationId: adminShortsFeedbackSummary
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: canal
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: days
+          in: query
+          schema:
+            type: integer
+            default: 30
+            minimum: 1
+            maximum: 365
+      responses:
+        "200":
+          description: Resumo do período
+        "403":
+          description: Usuário não é admin
+
+  /shorts/{id}/like:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    post:
+      tags: [Shorts]
+      summary: Adicionar like (idempotente)
+      operationId: shortsLike
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Like registrado ou já existia
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      likes_count:
+                        type: integer
+                        example: 1241
+                      user_liked:
+                        type: boolean
+                        example: true
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Shorts]
+      summary: Remover like (idempotente)
+      operationId: shortsUnlike
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Like removido ou já não existia
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      likes_count:
+                        type: integer
+                        example: 1240
+                      user_liked:
+                        type: boolean
+                        example: false
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # PROGRESSO
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /progress:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    get:
+      tags: [Progresso]
+      summary: Listar conteúdos com progresso do usuário
+      description: Usado para a seção "Continuar assistindo".
+      operationId: progressList
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Lista de progresso paginada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProgressEntry'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+
+  /progress/{content_id}:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    get:
+      tags: [Progresso]
+      summary: Progresso em conteúdo específico
+      description: Retorna 200 mesmo sem progresso registrado (position_seconds=0, completed=false, last_watched_at=null). 404 se o content_id não existir no catálogo do canal atual.
+      operationId: progressGet
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: content_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Progresso encontrado, ou sem progresso ainda (position_seconds=0, completed=false)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ProgressEntry'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          description: Conteúdo não encontrado — inclusive se pertencer a outro canal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    put:
+      tags: [Progresso]
+      summary: Atualizar posição de reprodução
+      description: >
+        base_revision e operation_id formam um par opcional durante compatibilidade legada;
+        obrigatórios quando PROGRESS_REQUIRE_REVISION=true. Cada operação conserva UUID e payload
+        no retry. Revisão comparada atomicamente; nenhuma mesclagem pelo maior tempo.
+        Retry idêntico da última operação aceita não altera revisão nem last_watched_at.
+        Se houver escrita posterior, retry antigo retorna 409 com estado atual.
+      operationId: progressUpdate
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: content_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [position_seconds, completed]
+              properties:
+                episode_id:
+                  type: ["string", "null"]
+                  format: uuid
+                  description: Obrigatório para séries
+                position_seconds:
+                  type: integer
+                  minimum: 0
+                  example: 3600
+                duration_seconds:
+                  type: ["integer", "null"]
+                  minimum: 1
+                  description: Duração real informada pelo player; usada para calcular o percentual assistido.
+                completed:
+                  type: boolean
+                base_revision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740990
+                  description: Revisão lida antes desta intenção, preservada no retry.
+                operation_id:
+                  type: string
+                  format: uuid
+                  description: UUID estável para a mesma operação; obrigatório junto com base_revision.
+      responses:
+        "200":
+          description: Progresso atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ProgressEntry'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          description: Conteúdo não encontrado — inclusive se pertencer a outro canal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+        "409":
+          description: PROGRESS_CONFLICT; estado remoto prevalece, sem reenvio automático com base nova.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                      message:
+                        type: string
+                  data:
+                    $ref: '#/components/schemas/ProgressEntry'
+        "428":
+          description: PROGRESS_UPDATE_REQUIRED; cliente precisa implementar o contrato versionado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags: [Progresso]
+      summary: Resetar progresso de conteúdo
+      description: >
+        Exclusão lógica preserva revisão e recusa escritas/remoções antigas.
+        Repetir a mesma operação versionada retorna data=true e a mesma meta.progress.revision.
+        Clientes antigos recebem data=true em modo compatível; não há garantia global enquanto
+        escritas legadas forem permitidas. Não remover fisicamente tombstones no rollback.
+      operationId: progressDelete
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: content_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                base_revision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740990
+                operation_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: Progresso removido logicamente; data=true e meta.progress inclui revision/cleared.
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+        "409":
+          description: PROGRESS_CONFLICT; estado remoto prevalece, sem reenvio automático com base nova.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                      message:
+                        type: string
+                  data:
+                    $ref: '#/components/schemas/ProgressEntry'
+        "428":
+          description: PROGRESS_UPDATE_REQUIRED; cliente precisa implementar o contrato versionado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # WATCHLIST
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /watchlist:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    get:
+      tags: [Watchlist]
+      summary: Listar watchlist do usuário
+      operationId: watchlistList
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Watchlist paginada (pode ser vazia)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WatchlistEntry'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/CanalNotFound'
+    post:
+      tags: [Watchlist]
+      summary: Adicionar à watchlist (idempotente)
+      operationId: watchlistAdd
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content_id]
+              properties:
+                content_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: Adicionado ou já estava na lista
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/WatchlistEntry'
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          description: Conteúdo não encontrado — inclusive se pertencer a outro canal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /watchlist/{content_id}:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    delete:
+      tags: [Watchlist]
+      summary: Remover da watchlist (idempotente)
+      operationId: watchlistRemove
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: content_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Removido ou já não estava na lista
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+
+  /watchlist/check/{content_id}:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    get:
+      tags: [Watchlist]
+      summary: Verificar se conteúdo está na watchlist
+      operationId: watchlistCheck
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCanalHeader'
+        - name: content_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Status na watchlist
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [in_watchlist]
+                    properties:
+                      in_watchlist:
+                        type: boolean
+        "400":
+          $ref: '#/components/responses/CanalRequired'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # USUÁRIO
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /user/profile:
+    parameters:
+      - $ref: '#/components/parameters/AccountProfileHeader'
+    get:
+      tags: [Usuário]
+      summary: Obter perfil do usuário
+      operationId: userProfile
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Perfil do usuário
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/UserProfile'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+    put:
+      tags: [Usuário]
+      summary: Atualizar nome e/ou email
+      operationId: userProfileUpdate
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  example: Filipe Santos Atualizado
+                email:
+                  type: string
+                  format: email
+                  example: novo@exemplo.com
+      responses:
+        "200":
+          description: Perfil atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/UserProfile'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /user/password:
+    put:
+      tags: [Usuário]
+      summary: Trocar senha
+      operationId: userPasswordUpdate
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, password, password_confirmation]
+              properties:
+                current_password:
+                  type: string
+                  example: senhaAtual123!
+                password:
+                  type: string
+                  minLength: 8
+                  example: novaSenha456!
+                password_confirmation:
+                  type: string
+                  example: novaSenha456!
+      responses:
+        "204":
+          description: Senha alterada (sem body)
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /user/avatar:
+    post:
+      tags: [Usuário]
+      summary: Upload de avatar
+      operationId: userAvatarUpload
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [avatar]
+              properties:
+                avatar:
+                  type: string
+                  format: binary
+                  description: Imagem JPG, PNG ou WebP — máximo 2MB
+      responses:
+        "200":
+          description: Avatar atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [avatar_url]
+                    properties:
+                      avatar_url:
+                        type: string
+                        format: uri
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /user/subscription:
+    get:
+      tags: [Usuário]
+      summary: Status e plano de assinatura
+      operationId: userSubscription
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Dados da assinatura
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Subscription'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+
+  /user/account:
+    delete:
+      tags: [Usuário]
+      summary: Remover conta
+      description: |
+        Exclusão imediata (soft delete), exige confirmação de senha atual. Anonimiza
+        nome/e-mail/avatar, troca a senha por uma aleatória e revoga todos os tokens
+        (incluindo o desta própria requisição) — a conta deixa de ser utilizável na
+        hora. Dados que apontam pra este usuário (watch progress, comentários, posts
+        de comunidade) não são apagados, só ficam sem informação pessoal atrelada.
+      operationId: userAccountDelete
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password]
+              properties:
+                current_password:
+                  type: string
+                  example: senhaAtual123!
+      responses:
+        "204":
+          description: Conta removida (sem body)
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # COMUNIDADES
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /communities:
+    get:
+      tags: [Comunidades]
+      summary: Pesquisar/listar comunidades
+      description: >
+        Sem `q`, lista todas as comunidades visíveis (paginado). Com `q`, filtra por
+        nome. Sempre retorna só comunidades públicas ou onde o usuário já é membro ativo.
+      operationId: communitiesSearch
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+          description: Termo de busca por nome (opcional)
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        "200":
+          description: Lista paginada de comunidades
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Community'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+    post:
+      tags: [Comunidades]
+      summary: Criar comunidade
+      description: O criador vira admin automaticamente (community_members role=admin, status=active).
+      operationId: communitiesCreate
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  example: Fãs de Jerusa Defende
+                description:
+                  type: ["string", "null"]
+                visibility:
+                  type: string
+                  enum: [public, private]
+                  default: public
+      responses:
+        "201":
+          description: Comunidade criada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Community'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /communities/{community_id}:
+    parameters:
+      - name: community_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [Comunidades]
+      summary: Detalhe de uma comunidade
+      description: Comunidade privada só é visível para membro ativo.
+      operationId: communitiesShow
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Dados da comunidade
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Community'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          description: Comunidade privada e usuário autenticado não é membro ativo
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: FORBIDDEN
+                  message: Esta comunidade é privada. Você precisa ser membro para visualizá-la.
+                  details: null
+        "404":
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Comunidades]
+      summary: Editar dados básicos da comunidade
+      description: Apenas admin ativo da comunidade pode editar.
+      operationId: communitiesUpdate
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                description:
+                  type: ["string", "null"]
+                visibility:
+                  type: string
+                  enum: [public, private]
+      responses:
+        "200":
+          description: Comunidade atualizada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Community'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          description: Usuário autenticado não é admin ativo desta comunidade
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: FORBIDDEN
+                  message: Apenas administradores da comunidade podem editá-la.
+                  details: null
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /communities/{community_id}/join:
+    post:
+      tags: [Comunidades]
+      summary: Entrar ou solicitar entrada em uma comunidade
+      description: >
+        Comunidade pública: entra direto (status=active). Comunidade privada sem convite
+        prévio: cria solicitação pendente (status=requested) — aprovação é feita por um
+        admin fora do escopo desta issue. Se o usuário já tinha convite pendente de um
+        admin (status=invited, TV-94), esta chamada aceita o convite. Idempotente se já
+        for membro ativo ou já tiver solicitação pendente.
+      operationId: communitiesJoin
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: community_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Já era membro, já tinha solicitação pendente, ou convite aceito agora
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/CommunityMembership'
+        "201":
+          description: Nova adesão ou solicitação criada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/CommunityMembership'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  /communities/{community_id}/invite:
+    post:
+      tags: [Comunidades]
+      summary: Convidar um usuário para a comunidade
+      description: >
+        Restrito a admin ativo da comunidade. Identifica o convidado por e-mail (não
+        existe busca de usuários no app). Cria community_members com status=invited;
+        o convidado aceita chamando POST /communities/{id}/join (TV-93). Idempotente
+        se o usuário já for membro, já tiver convite pendente, ou já tiver solicitação
+        pendente (não promove requested para active).
+      operationId: communitiesInvite
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: community_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        "200":
+          description: Convite já existia, usuário já era membro, ou já tinha solicitação pendente
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/CommunityMember'
+        "201":
+          description: Convite criado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/CommunityMember'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          description: Usuário autenticado não é admin ativo desta comunidade
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: FORBIDDEN
+                  message: Apenas administradores da comunidade podem convidar membros.
+                  details: null
+        "404":
+          description: >
+            Comunidade não encontrada, ou nenhum usuário ativo com esse e-mail.
+            Um usuário banido responde igual a "não encontrado" — não distinguimos
+            os dois casos pra não revelar status de moderação de terceiros pra
+            qualquer admin de comunidade.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /communities/{community_id}/posts:
+    parameters:
+      - name: community_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Comunidades]
+      summary: Publicar um post na comunidade
+      description: Restrito a membros ativos (qualquer papel, não só admin).
+      operationId: communityPostsCreate
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                body: { type: ["string", "null"] }
+                media_url: { type: ["string", "null"], format: uri }
+                media_type: { type: ["string", "null"], enum: [image, video] }
+      responses:
+        "201":
+          description: Post criado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { data: { $ref: '#/components/schemas/CommunityPost' } }
+        "401": { $ref: '#/components/responses/Unauthenticated' }
+        "403":
+          description: Usuário não é membro ativo desta comunidade
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "422": { $ref: '#/components/responses/ValidationError' }
+    get:
+      tags: [Comunidades]
+      summary: Linha da comunidade (cronológico, paginado)
+      operationId: communityPostsIndex
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, default: 20, maximum: 100 }
+      responses:
+        "200":
+          description: Linha paginada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/CommunityPost' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        "401": { $ref: '#/components/responses/Unauthenticated' }
+        "403":
+          description: Usuário não é membro ativo desta comunidade
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+  /communities/{community_id}/posts/trending:
+    get:
+      tags: [Comunidades]
+      summary: Tendências da comunidade (ranqueado por engajamento)
+      operationId: communityPostsTrending
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: community_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 10, maximum: 50 }
+      responses:
+        "200":
+          description: Posts ranqueados por score de tendência
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/CommunityTrendingPost' }
+        "401": { $ref: '#/components/responses/Unauthenticated' }
+        "403":
+          description: Usuário não é membro ativo desta comunidade
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+  /communities/{community_id}/posts/{post_id}/view:
+    post:
+      tags: [Comunidades]
+      summary: Registrar view de um post da comunidade
+      description: Idempotente por dia (1 view por usuário por post por dia).
+      operationId: communityPostsView
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: community_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: post_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: View registrada (ou já existia hoje)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      post_id: { type: string, format: uuid }
+                      views_count: { type: integer }
+        "401": { $ref: '#/components/responses/Unauthenticated' }
+        "403":
+          description: Usuário não é membro ativo desta comunidade
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "404":
+          description: Comunidade não encontrada, ou post não pertence a esta comunidade
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # LINHA (FEED PÚBLICO)
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /linha/feed:
+    get:
+      tags: [Linha]
+      summary: Feed público Linha (cronológico, paginado)
+      operationId: linhaFeed
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: per_page
+          in: query
+          schema: { type: integer, default: 10, maximum: 50 }
+      responses:
+        "200":
+          description: Feed paginado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/LinhaPost' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+
+  /linha/{post_id}/like:
+    post:
+      tags: [Linha]
+      summary: Curtir/descurtir um post da Linha
+      operationId: linhaToggleLike
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Curtida alternada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      post_id: { type: string, format: uuid }
+                      liked: { type: boolean }
+                      likes_count: { type: integer }
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  /linha/{post_id}/comments:
+    get:
+      tags: [Linha]
+      summary: Lista comentários de um post da Linha (raiz + 1 nível de respostas)
+      operationId: linhaCommentsIndex
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Comentários raiz, com respostas aninhadas
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/LinhaComment' }
+                  meta:
+                    type: object
+                    properties:
+                      total: { type: integer }
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Linha]
+      summary: Cria um comentário (ou resposta) num post da Linha
+      operationId: linhaCommentsStore
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, maxLength: 1000 }
+                parent_comment_id:
+                  description: Só é permitido responder a comentários principais (1 nível de profundidade)
+                  type: ["string", "null"]
+                  format: uuid
+      responses:
+        "201":
+          description: Comentário criado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/LinhaComment' }
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /linha/comments/{comment_id}/like:
+    post:
+      tags: [Linha]
+      summary: Curtir/descurtir um comentário da Linha
+      operationId: linhaCommentsToggleLike
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: comment_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Curtida alternada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      comment_id: { type: string, format: uuid }
+                      liked: { type: boolean }
+                      likes_count: { type: integer }
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  /linha/comments/{comment_id}/report:
+    post:
+      tags: [Linha]
+      summary: Denunciar um comentário da Linha
+      operationId: linhaCommentsReport
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: comment_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  enum: [spam, offensive, harassment, other]
+      responses:
+        "200":
+          description: Denúncia registrada (idempotente — 1 por usuário por comentário)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      comment_id: { type: string, format: uuid }
+                      reported: { type: boolean }
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          description: Autor tentando denunciar o próprio comentário
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /linha/comments/{comment_id}:
+    delete:
+      tags: [Linha]
+      summary: Apaga um comentário próprio da Linha (soft delete)
+      operationId: linhaCommentsDestroy
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: comment_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Comentário apagado (soft delete — respostas de terceiros são preservadas)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      comment_id: { type: string, format: uuid }
+                      deleted: { type: boolean }
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # ADMIN — UPLOAD (TUS)
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /admin/upload/session:
+    post:
+      tags: [Admin — Upload]
+      summary: Criar sessão de upload TUS
+      operationId: adminUploadCreateSession
+      description: |
+        Cria um vídeo (metadados) no provider ativo e devolve as credenciais necessárias
+        para que o **browser** faça o upload binário diretamente ao provider via protocolo
+        TUS — sem passar pelo servidor Laravel.
+
+        **Retorna 501** se o provider ativo não implementar `VideoUploadProvider` (hoje,
+        nenhum provider ativo implementa upload — ver seção "Provider de vídeo" do README).
+
+        Se `target_type` e `target_id` forem fornecidos, o servidor valida que o content/episode
+        existe **antes** de criar o vídeo, evitando GUIDs órfãos.
+
+        Após o upload TUS concluir, use `PATCH /admin/upload/link` para vincular o `guid`
+        ao content ou episode.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title:
+                  type: string
+                  maxLength: 255
+                  description: Título do vídeo no provider ativo
+                  example: Jerusa Defende — Episódio 1
+                target_type:
+                  type: ["string", "null"]
+                  enum: [content, episode]
+                  description: Tipo do recurso que receberá o `video_ref`. Opcional — pode ser vinculado depois via `/link`.
+                  example: episode
+                target_id:
+                  type: ["string", "null"]
+                  format: uuid
+                  description: UUID do content ou episode. Obrigatório quando `target_type` é informado.
+                  example: f47ac10b-58cc-4372-a567-0e02b2c3d479
+            examples:
+              filme:
+                summary: Upload de filme sem vinculação prévia
+                value:
+                  title: "Meu Filme 2026"
+              episodio:
+                summary: Upload de episódio com vinculação prévia
+                value:
+                  title: "Série Incrível — S01E03"
+                  target_type: episode
+                  target_id: f47ac10b-58cc-4372-a567-0e02b2c3d479
+      responses:
+        "201":
+          description: Sessão criada — credenciais TUS prontas para uso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/UploadSession'
+              example:
+                data:
+                  guid: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+                  tus_upload_url: https://example-video-provider.test/tusupload
+                  tus_headers:
+                    AuthorizationSignature: a1b2c3d4e5f6789abcdef0123456789abcdef0123456789abcdef0123456789ab
+                    AuthorizationExpire: 1751072400
+                    VideoId: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+                    LibraryId: "123456"
+                  expires_at: "2026-06-26T22:00:00Z"
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          description: Usuário autenticado não tem role admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: FORBIDDEN
+                  message: Acesso restrito a administradores.
+                  details: null
+        "404":
+          description: target_id não encontrado (content ou episode inexistente)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/upload/link:
+    patch:
+      tags: [Admin — Upload]
+      summary: Vincular video_ref a content ou episode
+      operationId: adminUploadLink
+      description: |
+        Salva o `video_ref` (= GUID/ID do vídeo no provider ativo) no registro do content
+        ou episode no banco. Após este passo, o app pode solicitar URLs de playback via
+        `POST /playback/{id}/url`.
+
+        Pode ser chamado assim que o upload terminar — não é necessário aguardar o fim da
+        transcodificação. O vídeo ficará acessível via playback assim que o provider
+        concluir o processamento.
+
+        **Idempotente:** chamar novamente com o mesmo `video_ref` sobrescreve o valor anterior.
+        Não depende de nenhum provider específico — sempre disponível.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [video_ref, target_type, target_id]
+              properties:
+                video_ref:
+                  type: string
+                  description: GUID/ID retornado pelo provider (= `guid` da sessão de upload)
+                  example: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+                target_type:
+                  type: string
+                  enum: [content, episode]
+                  description: Tipo do recurso a ser atualizado
+                  example: episode
+                target_id:
+                  type: string
+                  format: uuid
+                  description: UUID do content ou episode no banco
+                  example: f47ac10b-58cc-4372-a567-0e02b2c3d479
+            examples:
+              filme:
+                summary: Vinculação a um filme (content)
+                value:
+                  video_ref: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+                  target_type: content
+                  target_id: f47ac10b-58cc-4372-a567-0e02b2c3d479
+              episodio:
+                summary: Vinculação a um episódio de série
+                value:
+                  video_ref: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+                  target_type: episode
+                  target_id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+      responses:
+        "200":
+          description: Vínculo salvo com sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [video_ref]
+                    properties:
+                      video_ref:
+                        type: string
+                        example: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+              example:
+                data:
+                  video_ref: 5b8e1c2a-3d4f-4e0a-b5c6-7d8e9f0a1b2c
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          description: Usuário não tem role admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          description: content ou episode não encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/videos:
+    get:
+      tags: [Admin — Vídeos]
+      summary: Listar/buscar a biblioteca de vídeos do provider ativo
+      operationId: adminListVideoLibrary
+      description: |
+        Lista os vídeos que já existem no provider ativo (nunca faz upload), pra
+        o admin identificar o que ainda falta organizar (vincular a Content ou
+        Episode). Paginação é por página numerada (`page`/`per_page`), não
+        cursor — convenção da área admin, diferente dos feeds públicos de
+        catálogo/shorts.
+
+        `search` é repassado ao provider ativo como busca por título (não é
+        filtrado localmente); vazio ou ausente lista a biblioteca inteira.
+
+        **Retorna 501** se o provider ativo não implementar `VideoLibraryProvider`
+        (hoje, biblioteca só existe com `VIDEO_PROVIDER=player_tvsim`).
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Busca por título, repassada ao provider ativo
+          example: piloto
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: per_page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Página da biblioteca, com organized/linked_to já cruzados
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/VideoLibraryItem'
+                  meta:
+                    type: object
+                    required: [total, per_page, current_page, last_page]
+                    properties:
+                      total:
+                        type: integer
+                      per_page:
+                        type: integer
+                      current_page:
+                        type: integer
+                      last_page:
+                        type: integer
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "501":
+          description: Provider ativo não suporta listagem de biblioteca
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: VIDEO_LIBRARY_UNAVAILABLE
+                  message: Organização de vídeos não disponível — o provedor de vídeo ativo não suporta listagem de biblioteca.
+                  details: null
+
+  /admin/videos/{id}/preview:
+    get:
+      tags: [Admin — Vídeos]
+      summary: Gerar URL de preview de um vídeo da biblioteca
+      operationId: adminPreviewVideoLibraryItem
+      description: >-
+        Resolve uma URL de preview assinada via `VideoPlaybackProvider` do
+        provider ativo, para o admin conferir o vídeo antes de vincular.
+        Erros do provider ativo (ex.: `id` inexistente) ainda não têm um
+        formato de erro dedicado documentado aqui — hoje propagam como erro
+        genérico do framework.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: ID do vídeo no provider ativo (mesmo valor de `VideoLibraryItem.id`/`video_ref`)
+      responses:
+        "200":
+          description: URL de preview assinada, pronta para uso em um player
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [preview_url]
+                    properties:
+                      preview_url:
+                        type: string
+                        format: uri
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+
+  /admin/canais:
+    get:
+      tags: [Admin — Canais]
+      summary: Listar canais em que o admin autenticado pode escrever
+      operationId: adminListCanais
+      description: >
+        Diferente de GET /canais (público): não filtra is_active/visibility —
+        super_admin vê todos os canais (inclusive inativo/privado, precisa
+        gerenciá-los); editor/viewer veem só os canais vinculados via
+        admin_canal. Alimenta o seletor de canal dos formulários de criação
+        de conteúdo/short do admin-apptvsim.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Lista de canais que o ator pode escrever (vazia se editor sem nenhum vínculo)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AdminCanal'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # ADMIN — GRADE AO VIVO
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /admin/horarios:
+    get:
+      tags: [Admin — Grade Ao Vivo]
+      summary: Listar a grade semanal de um canal
+      operationId: adminListHorarios
+      description: >
+        Retorna a semana inteira do canal informado, ordenada por
+        day_of_week e start_time. Sem paginação. Leitura liberada pra
+        qualquer role (inclusive viewer) desde que tenha acesso ao canal —
+        super_admin sempre tem, editor/viewer só se vinculado via
+        admin_canal.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: canal
+          in: query
+          required: true
+          description: uuid do canal (tenancy)
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Grade do canal (pode ser vazia)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AdminHorario'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "404":
+          description: Canal não encontrado, inativo, ou sem acesso do ator (mesmo código pros dois casos — não revela a existência do canal a quem não tem acesso)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+    post:
+      tags: [Admin — Grade Ao Vivo]
+      summary: Criar um bloco na grade
+      operationId: adminCreateHorario
+      description: >
+        Exige `editor` ou `super_admin` com acesso de escrita ao canal.
+        type=conteudo exige exatamente um de content/episode; type=comercial
+        não aceita nenhum dos dois. content/episode precisam pertencer ao
+        mesmo canal do bloco. Série/minissérie não pode ser passada em
+        content — use episode. Para conteúdo, `end_time` é proibido: o
+        servidor consulta a duração real do vídeo, calcula e persiste o fim.
+        Comercial continua exigindo `end_time`. Bloco não pode se sobrepor a
+        outro já existente no mesmo canal e day_of_week.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [canal, type, day_of_week, start_time]
+              allOf:
+                - if:
+                    properties:
+                      type:
+                        const: conteudo
+                    required: [type]
+                  then:
+                    properties:
+                      end_time: false
+                - if:
+                    properties:
+                      type:
+                        const: comercial
+                    required: [type]
+                  then:
+                    properties:
+                      end_time:
+                        type: string
+                    required: [end_time]
+              properties:
+                canal:
+                  type: string
+                  format: uuid
+                  description: uuid do canal (tenancy) dono do bloco
+                type:
+                  type: string
+                  enum: [conteudo, comercial]
+                day_of_week:
+                  type: integer
+                  minimum: 0
+                  maximum: 6
+                  description: 0=domingo ... 6=sábado
+                start_time:
+                  type: string
+                  pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+                  example: "20:30"
+                end_time:
+                  type: string
+                  description: 'Obrigatório somente para type=comercial; proibido para type=conteudo. HH:MM ou exatamente "24:00".'
+                  pattern: '^([01]\d|2[0-3]):[0-5]\d$|^24:00$'
+                  example: "22:45"
+                content:
+                  type: ["string", "null"]
+                  format: uuid
+                  description: uuid de Content — só quando type=conteudo e não é série/minissérie
+                episode:
+                  type: ["string", "null"]
+                  format: uuid
+                  description: uuid de Episode — só quando type=conteudo e o conteúdo é episódio de série
+                is_active:
+                  type: boolean
+                  default: true
+      responses:
+        "201":
+          description: Bloco criado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AdminHorario'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          description: Canal informado não existe ou está inativo
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "422":
+          description: >
+            Payload inválido — inclui XOR de content/episode violado, série
+            passada direto em content, content/episode de outro canal, vídeo
+            ausente/sem duração, end_time manual em conteúdo, fim comercial
+            inválido, duração que ultrapassa meia-noite, ou sobreposição
+            com outro bloco do mesmo canal/dia
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "503":
+          description: O provider de vídeo está indisponível para consultar a duração
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /admin/horarios/{id}:
+    put:
+      tags: [Admin — Grade Ao Vivo]
+      summary: Atualizar um bloco da grade
+      operationId: adminUpdateHorario
+      description: >
+        Todos os campos são opcionais (atualização parcial); as mesmas
+        regras de negócio do POST valem sobre o estado final do bloco após o
+        merge. Alterar início, content ou episode de um bloco de conteúdo
+        recalcula seu fim. Ao trocar conteúdo por comercial, `end_time`
+        precisa vir no mesmo request.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              allOf:
+                - if:
+                    properties:
+                      type:
+                        const: conteudo
+                    required: [type]
+                  then:
+                    properties:
+                      end_time: false
+              properties:
+                type:
+                  type: string
+                  enum: [conteudo, comercial]
+                day_of_week:
+                  type: integer
+                  minimum: 0
+                  maximum: 6
+                start_time:
+                  type: string
+                  pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+                end_time:
+                  type: string
+                  description: 'Somente para comercial; em conteúdo o fim é calculado pelo servidor. HH:MM ou exatamente "24:00".'
+                  pattern: '^([01]\d|2[0-3]):[0-5]\d$|^24:00$'
+                content:
+                  type: ["string", "null"]
+                  format: uuid
+                episode:
+                  type: ["string", "null"]
+                  format: uuid
+                is_active:
+                  type: boolean
+      responses:
+        "200":
+          description: Bloco atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AdminHorario'
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+        "503":
+          description: O provider de vídeo está indisponível para consultar a duração
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    delete:
+      tags: [Admin — Grade Ao Vivo]
+      summary: Remover um bloco da grade
+      operationId: adminDeleteHorario
+      description: Remoção definitiva (sem soft delete) — um bloco é barato de recriar.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Bloco removido
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted:
+                        type: boolean
+                        enum: [true]
+        "401":
+          $ref: '#/components/responses/Unauthenticated'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # HEALTH
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /health:
+    get:
+      tags: []
+      summary: Readiness check da API
+      description: >-
+        Verifica as dependências (banco e cache). Retorna 200 quando todas
+        estão saudáveis e 503 quando alguma está degradada. O liveness simples
+        fica em `GET /up` (nativo do Laravel).
+      operationId: healthCheck
+      responses:
+        "200":
+          description: API operacional — todas as dependências saudáveis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example:
+                name: AppTvSim API
+                status: ok
+                checks:
+                  database: ok
+                  cache: ok
+                version: null
+        "503":
+          description: API degradada — alguma dependência indisponível
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example:
+                name: AppTvSim API
+                status: degraded
+                checks:
+                  database: error
+                  cache: ok
+                version: null
+
+  "/user/profiles":
+    get:
+      tags:
+      - Auth
+      summary: Listar perfis da mesma conta
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      "$ref": "#/components/schemas/AccountProfile"
+        '401':
+          description: Sessão ausente ou inválida
+        '404':
+          description: Perfil inexistente ou de outra conta
+    post:
+      tags:
+      - Auth
+      summary: Criar perfil sem novo login
+      security:
+      - BearerAuth: []
+      responses:
+        '201':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    "$ref": "#/components/schemas/AccountProfile"
+        '401':
+          description: Sessão ausente ou inválida
+        '404':
+          description: Perfil inexistente ou de outra conta
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - "$ref": "#/components/schemas/AccountProfileWrite"
+              - required:
+                - name
+  "/user/profiles/{profileId}":
+    parameters:
+    - name: profileId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    patch:
+      tags:
+      - Auth
+      summary: Editar identidade e preferências do perfil
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    "$ref": "#/components/schemas/AccountProfile"
+        '401':
+          description: Sessão ausente ou inválida
+        '404':
+          description: Perfil inexistente ou de outra conta
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/AccountProfileWrite"
+    delete:
+      tags:
+      - Auth
+      summary: Remover perfil adicional
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted:
+                        type: boolean
+        '401':
+          description: Sessão ausente ou inválida
+        '404':
+          description: Perfil inexistente ou de outra conta
+        '409':
+          description: O perfil principal não pode ser removido
+  "/user/profiles/{profileId}/avatar":
+    parameters:
+    - name: profileId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    post:
+      tags:
+      - Auth
+      summary: Enviar foto do perfil
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      avatar_url:
+                        type: string
+        '401':
+          description: Sessão ausente ou inválida
+        '404':
+          description: Perfil inexistente ou de outra conta
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+              - avatar
+              properties:
+                avatar:
+                  type: string
+                  format: binary
+                  description: JPEG, PNG ou WebP; até 5 MB

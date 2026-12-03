@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Textos do canal e dos botões de notificação do background_downloader. -->
+    <string name="bg_downloader_notification_channel_name">Downloads</string>
+    <string name="bg_downloader_notification_channel_description">Progresso dos downloads para assistir offline</string>
+    <string name="bg_downloader_cancel">Cancelar</string>
+    <string name="bg_downloader_pause">Pausar</string>
+    <string name="bg_downloader_resume">Retomar</string>
+</resources>

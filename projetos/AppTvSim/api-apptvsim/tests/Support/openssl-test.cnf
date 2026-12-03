@@ -1,0 +1,4 @@
+# Minimal configuration used only to generate ephemeral RSA keys in tests.
+[req]
+distinguished_name = test_distinguished_name
+[test_distinguished_name]

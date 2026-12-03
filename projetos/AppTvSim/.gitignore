@@ -1,0 +1,32 @@
+# Personal environments and credentials
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.testing.example
+**/key.properties
+**/local.properties
+**/*.keystore
+**/*.jks
+**/*.p12
+**/*.pem
+**/.dev-session.json
+# Generated files and local data
+**/node_modules/
+**/vendor/
+**/.next/
+**/.dart_tool/
+**/.gradle/
+**/.cxx/
+**/.kotlin/
+**/build/
+**/coverage/
+**/test/failures/
+**/.flutter-plugins-dependencies
+**/tsconfig.tsbuildinfo
+**/.phpunit.result.cache
+**/database/*.sqlite*
+**/*.log
+**/*.apk
+**/*.aab
+**/*.ipa
+**/*.zip

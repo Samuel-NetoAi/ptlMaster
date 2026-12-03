@@ -1,10 +1,10 @@
 # React + Vite
 
-## Aplicativo de streaming executável
+## Projeto TV Sim Brasil
 
-[Código do aplicativo Flutter e instruções para executar](apps/streaming-showcase/README.md)
+[Código do projeto real AppTvSim](projetos/AppTvSim/README.md)
 
-Recorte autorizado do aplicativo profissional, com componentes reais do catálogo, navegação e player, conectado a dados fictícios e vídeo local. Inclui testes, imagens da interface e registro das adaptações.
+Aplicativo Flutter, API Laravel e painel Next.js, com identidade visual e código atuais do TV Sim Brasil. A cópia pública preserva o projeto e exclui credenciais, dados privados e materiais operacionais. A demonstração anterior Stream Lab foi substituída pelo projeto real.
 
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
@@ -26,4 +26,4 @@ If you are developing a production application, we recommend using TypeScript wi
 
 [Plataforma de streaming — estudo de caso](docs/cases/plataforma-streaming.md)
 
-Participação no desenvolvimento de aplicativo Flutter, API Laravel e painel Next.js. Apresentação anônima da experiência, com desafios de engenharia e práticas de validação.
+Participação no desenvolvimento do TV Sim Brasil com Flutter, Laravel e Next.js. O código do projeto está disponível no link acima, com comparação da base anterior e registro dos ajustes de privacidade.

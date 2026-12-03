@@ -1,10 +1,10 @@
-# Plataforma de streaming estudo de caso
+# TV Sim Brasil estudo de caso
 
 **Samuel Neto · Desenvolvimento de aplicações**
 
 Participação no desenvolvimento e na evolução de uma plataforma de streaming, com aplicativo mobile, API e painel administrativo. O trabalho envolve transformar requisitos de catálogo e reprodução em fluxos de uso, tratar falhas de conexão e validar o comportamento das funcionalidades.
 
-Esta apresentação descreve a experiência profissional de forma anônima. A identidade do produto, as telas comerciais, o código-fonte completo e as integrações de produção permanecem reservados. Um [recorte autorizado e executável do aplicativo](../../apps/streaming-showcase/README.md), com componentes reais e dados fictícios, está disponível neste repositório.
+O [código do projeto real TV Sim Brasil](../../projetos/AppTvSim/README.md) está disponível neste repositório, com aplicativo Flutter, API Laravel e painel Next.js. A publicação preserva a identidade do produto e os fontes atuais; credenciais, dados privados e materiais operacionais não acompanham a cópia pública.
 
 ## Contexto do produto
 
