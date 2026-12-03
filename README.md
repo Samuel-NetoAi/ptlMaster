@@ -1,5 +1,12 @@
 # React + Vite
 
+## Aplicativo de streaming executável
+
+[Código do aplicativo Flutter e instruções para executar](apps/streaming-showcase/README.md)
+
+Recorte autorizado do aplicativo profissional, com componentes reais do catálogo, navegação e player, conectado a dados fictícios e vídeo local. Inclui testes, imagens da interface e registro das adaptações.
+
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:
